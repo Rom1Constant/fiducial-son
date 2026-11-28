@@ -1,0 +1,944 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+</head>
+<body>
+<title>Fiducial Voix</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=VT323&display=swap">
+<style>
+  /* Terminal phosphore vert : la caméra en fond, teintée ; texte en VT323 ; lignes de balayage. */
+  :root {
+    --void: #010a03; --phosphor: #33ff66; --phosphor-hi: #b8ffc8; --phosphor-lo: #0f7a2e;
+    --dim: rgba(51, 255, 102, .55);
+    --mono: "VT323", "Courier New", ui-monospace, monospace;
+    color-scheme: dark;
+  }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: var(--void); color: var(--phosphor); }
+  body { font: 400 20px/1 var(--mono); -webkit-user-select: none; user-select: none; touch-action: manipulation; }
+
+  video, #fx, .crt { position: fixed; inset: 0; width: 100%; height: 100%; }
+  video {
+    object-fit: cover; background: var(--void);
+    /* camera en monochrome vert (retirer cette ligne pour l'image naturelle) */
+    filter: grayscale(1) sepia(1) hue-rotate(72deg) saturate(2.6) brightness(.82) contrast(1.15);
+  }
+  video.mirror { transform: scaleX(-1); }
+  .crt {
+    pointer-events: none; z-index: 1;
+    background:
+      repeating-linear-gradient(to bottom, rgba(0, 0, 0, .28) 0 1px, transparent 1px 3px),
+      radial-gradient(ellipse at center, transparent 55%, rgba(0, 0, 0, .65) 100%);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .crt { animation: flicker 4s steps(1) infinite; }
+    @keyframes flicker { 0%, 100% { opacity: 1; } 47% { opacity: .9; } 48% { opacity: 1; } 83% { opacity: .94; } }
+    .cursor { animation: blink 1s steps(1) infinite; }
+    @keyframes blink { 50% { opacity: 0; } }
+  }
+
+  .bar {
+    position: fixed; z-index: 2; left: 0; right: 0; display: flex; justify-content: space-between; align-items: center; gap: 12px;
+    padding-left: max(14px, env(safe-area-inset-left, 0px)); padding-right: max(14px, env(safe-area-inset-right, 0px));
+    text-shadow: 0 0 6px rgba(51, 255, 102, .6); text-transform: uppercase; letter-spacing: .04em;
+    font-variant-numeric: tabular-nums;
+  }
+  .bar.top { top: calc(env(safe-area-inset-top, 0px) + 10px); }
+  .bar.bottom { bottom: calc(env(safe-area-inset-bottom, 0px) + 12px); color: var(--dim); font-size: 18px; }
+  .title { color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .cam {
+    font: inherit; text-transform: uppercase; color: var(--phosphor); background: rgba(1, 10, 3, .55);
+    border: 1px solid var(--phosphor); padding: 4px 8px 2px; cursor: pointer; white-space: nowrap; flex: none;
+    text-shadow: inherit; box-shadow: 0 0 8px rgba(51, 255, 102, .35);
+  }
+  .cam:active { background: var(--phosphor); color: var(--void); }
+  .cam:focus-visible, .film:focus-visible, #clip:focus-visible + .film { outline: 2px dashed var(--phosphor-hi); outline-offset: 3px; }
+
+  .notice {
+    position: fixed; z-index: 3; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    width: min(88vw, 420px); display: flex; flex-direction: column; gap: 14px;
+    background: rgba(1, 10, 3, .88); border: 1px solid var(--phosphor); padding: 16px;
+    text-shadow: 0 0 6px rgba(51, 255, 102, .6); box-shadow: 0 0 18px rgba(51, 255, 102, .25);
+  }
+  .notice p { margin: 0; line-height: 1.15; }
+  .film {
+    align-self: flex-start; font: inherit; color: var(--void); background: var(--phosphor); padding: 6px 10px 4px;
+    cursor: pointer; text-transform: uppercase;
+  }
+  #clip { position: fixed; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+</style>
+
+<video id="video" playsinline muted autoplay></video>
+<canvas id="fx"></canvas>
+<div class="crt" aria-hidden="true"></div>
+
+<div class="bar top">
+  <span class="title">REACTIVISION/AMOEBA/ID 0<span class="cursor">_</span></span>
+  <button type="button" class="cam" id="cam" hidden>[CAM: ARR]</button>
+</div>
+<div class="bar bottom">
+  <span id="status">INIT CAMERA...</span>
+  <span id="fps"></span>
+</div>
+
+<div class="notice" id="notice" hidden>
+  <p>&gt; ACCES CAMERA DIRECT REFUSE DANS CETTE FENETRE.</p>
+  <p>&gt; POUR FILMER EN CONTINU, OUVRIR LA VERSION WEB (HTTPS).</p>
+  <input type="file" id="clip" accept="video/*" capture="environment">
+  <label for="clip" class="film">[ ANALYSER UN CLIP ]</label>
+</div>
+
+<script>/*
+ * fidtrack.js : portage JavaScript du coeur de libfidtrack (reacTIVision).
+ *
+ * D'après libfidtrack, Copyright (C) 2004 Ross Bencina,
+ * Maintainer (C) 2005-2022 Martin Kaltenbrunner.
+ * Licence : GNU LGPL 2.1 ou ultérieure (comme l'original).
+ *
+ * Chaîne : niveaux de gris -> seuillage Bernsen par tuiles -> segmentation
+ * en graphe d'adjacence de régions -> recherche des racines -> chaîne de
+ * profondeur "left heavy" -> identifiant amoeba.
+ * Les symboles amoeba sont sous CC BY-NC-SA (Kaltenbrunner & Bencina).
+ */
+(function (global) {
+  'use strict';
+
+  const BLACK = 0, WHITE = 255;
+  const FREE = 1, ADJ_ROOT = 2, SATURATED = 4, FRAGMENTED = 8, FUZZY = 16, ROOT = 32;
+  const NOT_TRAVERSED = -1, TRAVERSED = -2, TRAVERSING = -3;
+  const INVALID_ID = -1, FUZZY_ID = -2, YAMA_COUNT = 5, YAMA_ID = -5;
+  const LEAF_GATE_SIZE = 2;
+
+  const DEFAULT_TREES = ["w0122222212212121111","w0122212221222121111","w0122212221221221111","w0122212221212121111","w0122222212221211111","w0122221221221221111","w0122212212212211111","w0122221222122121111","w0122222222212111111","w0122221221212121111","w0122222122221211111","w0122221222122211111","w0122222222222121111","w0122221212121211111","w0122222121212121111","w0122222121212111111","w0122212212212121111","w0122222212222211111","w0122222212212211111","w0122221222121211111","w0122222221221221111","w0122222122222121111","w0122222222212211111","w0122212212121211111","w0122222212222121111","w0122122122121211111","w0122222212121211111","w0122222222122211111","w0122221221221211111","w0122222222222211111","w0122222122212111111","w0122212221212111111","w0122222122122111111","w0122212121212121111","w0122222221212111111","w0122222221221211111","w0122222212222111111","w0122222221222211111","w0122212212212111111","w0122222212221221111","w0122221222122111111","w0122222222122121111","w0122221222212111111","w0122222222122111111","w0122222222222221111","w0122222122212121111","w0122222122122121111","w0122222222121211111","w0122212221221211111","w0121212121212121111","w0122222222212221111","w0122222222221211111","w0122222222121111111","w0122222221222221111","w0122222222222111111","w0122222212212111111","w0122222212222221111","w0122222221212121111","w0122221222212211111","w0122121212121211111","w0122222221222121111","w0122222221222111111","w0122222122221221111","w0122122122122111111","w0122221222212121111","w0122222122212221111","w0122222122212211111","w0122222222221221111","w0122221221221111111","w0122212121212111111","w0122221222212221111","w0122212221221111111","w0122222222122221111","w0122221212121111111","w0122122121212121111","w0121212121212111111","w0122212221222111111","w0122222222221111111","w0122221221212111111","w0122222222212121111","w0122222212221111111","w0122221222211111111","w0122122122122121111","w0122221222121111111","w0122222122121211111","w0122222122211111111","w0122222221221111111","w0122222122222111111","w0122122121212111111","w0122222212211111111","w0122222222211111111","w0122222222111111111","w0122222221211111111","w0122222122221111111","w0122212212121111111","w0122222122121111111","w0122222122111111111","w0122222121211111111","w0122222212121111111","w0122222221111111111","w0122222212111111111","w0122221222111111111","w0122212221211111111","w0122221221211111111","w0122122122121111111","w0122212212211111111","w0122121212121111111","w0122212121211111111","b0122222212212121111","b0122212221222121111","b0122212221221221111","b0122212221212121111","b0122222212221211111","b0122221221221221111","b0122212212212211111","b0122221222122121111","b0122222222212111111","b0122221221212121111","b0122222122221211111","b0122221222122211111","b0122222222222121111","b0122221212121211111","b0122222121212121111","b0122222121212111111","b0122212212212121111","b0122222212222211111","b0122222212212211111","b0122221222121211111","b0122222221221221111","b0122222122222121111","b0122222222212211111","b0122212212121211111","b0122222212222121111","b0122122122121211111","b0122222212121211111","b0122222222122211111","b0122221221221211111","b0122222222222211111","b0122222122212111111","b0122212221212111111","b0122222122122111111","b0122212121212121111","b0122222221212111111","b0122222221221211111","b0122222212222111111","b0122222221222211111","b0122212212212111111","b0122222212221221111","b0122221222122111111","b0122222222122121111","b0122221222212111111","b0122222222122111111","b0122222222222221111","b0122222122212121111","b0122222122122121111","b0122222222121211111","b0122212221221211111","b0121212121212121111","b0122222222212221111","b0122222222221211111","b0122222222121111111","b0122222221222221111","b0122222222222111111","b0122222212212111111","b0122222212222221111","b0122222221212121111","b0122221222212211111","b0122121212121211111","b0122222221222121111","b0122222221222111111","b0122222122221221111","b0122122122122111111","b0122221222212121111","b0122222122212221111","b0122222122212211111","b0122222222221221111","b0122221221221111111","b0122212121212111111","b0122221222212221111","b0122212221221111111","b0122222222122221111","b0122221212121111111","b0122122121212121111","b0121212121212111111","b0122212221222111111","b0122222222221111111","b0122221221212111111","b0122222222212121111","b0122222212221111111","b0122221222211111111","b0122122122122121111","b0122221222121111111","b0122222122121211111","b0122222122211111111","b0122222221221111111","b0122222122222111111","b0122122121212111111","b0122222212211111111","b0122222222211111111","b0122222222111111111","b0122222221211111111","b0122222122221111111","b0122212212121111111","b0122222122121111111","b0122222122111111111","b0122222121211111111","b0122222212121111111","b0122222221111111111","b0122222212111111111","b0122221222111111111","b0122212221211111111","b0122221221211111111","b0122122122121111111","b0122212212211111111","b0122121212121111111","b0122212121211111111"];
+
+  /* ---------------------------------------------------------------- */
+  /* Table chaîne d'arbre -> identifiant                              */
+
+  function buildTreeIdMap(trees) {
+    const map = new Map();
+    map.set('w012211', YAMA_ID);
+    let minNode = 0x7fff, maxNode = 0, minDepth = 0x7fff, maxDepth = 0, minDeepLeafs = 0x7fff;
+    let id = 0;
+    for (const s of trees) {
+      const thisId = id++;
+      if (map.has(s)) continue;
+      map.set(s, thisId);
+      const len = s.length - 1;
+      if (len < minNode) minNode = len;
+      if (len > maxNode) maxNode = len;
+      let d = 0;
+      for (let i = 1; i < s.length; i++) d = Math.max(d, s.charCodeAt(i) - 48);
+      let deep = 0;
+      for (let i = 1; i < s.length; i++) if (s.charCodeAt(i) - 48 === d) deep++;
+      if (d < minDepth) minDepth = d;
+      if (d > maxDepth) maxDepth = d;
+      if (deep < minDeepLeafs) minDeepLeafs = deep;
+    }
+    return { map, minNode, maxNode, minDepth, maxDepth, maxAdjacencies: maxNode, minDeepLeafs };
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* Seuillage Bernsen par tuiles (tiled_bernsen_threshold.c)          */
+
+  class Thresholder {
+    constructor(width, height, tile) {
+      this.w = width; this.h = height; this.tile = tile;
+      this.first = tile >> 1;
+      this.fullSpans = ((width - this.first) / tile) | 0;
+      this.lastVec = width - this.first - this.fullSpans * tile;
+      this.mmW = this.fullSpans + 2;
+      this.firstBlockH = tile >> 1;
+      this.fullBlocks = ((height - this.firstBlockH) / tile) | 0;
+      this.lastBlockH = height - this.firstBlockH - this.fullBlocks * tile;
+      this.mmH = this.fullBlocks + 2;
+      this.thW = ((width / tile) | 0) + 1;
+      this.thH = ((height / tile) | 0) + 1;
+      this.minmax = new Uint8Array(this.mmW * this.mmH * 2);
+      this.thresh = new Uint8Array(this.thW * this.thH);
+    }
+
+    _span(mm, mi, src, si, count) {
+      let min = mm[mi], max = mm[mi + 1];
+      for (let i = 0; i < count; i++) {
+        const v = src[si + i];
+        if (v < min) min = v; else if (v > max) max = v;
+      }
+      mm[mi] = min; mm[mi + 1] = max;
+    }
+
+    _line(mi, src, si) {
+      const mm = this.minmax, t = this.tile;
+      this._span(mm, mi, src, si, this.first);
+      si += this.first; mi += 2;
+      for (let k = 0; k < this.fullSpans; k++) { this._span(mm, mi, src, si, t); mi += 2; si += t; }
+      this._span(mm, mi, src, si, this.lastVec);
+    }
+
+    _initRow(mi) {
+      const mm = this.minmax;
+      for (let k = 0; k < this.mmW; k++) { mm[mi + 2 * k] = 255; mm[mi + 2 * k + 1] = 0; }
+    }
+
+    run(src, dest, contrast) {
+      const w = this.w, t = this.tile, mm = this.minmax, th = this.thresh;
+      let mi = 0, si = 0;
+      const rowStride = 2 * this.mmW;
+      // min / max par tuile décalée d'une demi-tuile
+      this._initRow(mi);
+      for (let i = 0; i < this.firstBlockH; i++) { this._line(mi, src, si); si += w; }
+      mi += rowStride;
+      for (let b = 0; b < this.fullBlocks; b++) {
+        this._initRow(mi);
+        for (let j = 0; j < t; j++) { this._line(mi, src, si); si += w; }
+        mi += rowStride;
+      }
+      this._initRow(mi);
+      for (let i = 0; i < this.lastBlockH; i++) { this._line(mi, src, si); si += w; }
+
+      // seuil par tuile alignée : moyenne min/max sur 2x2 tuiles décalées
+      let ti = 0, a = 0;
+      for (let r = 0; r < this.thH; r++) {
+        let pa = a, pb = a + rowStride;
+        for (let c = 0; c < this.thW; c++) {
+          let minA = mm[pa], maxA = mm[pa + 1];
+          if (mm[pa + 2] < minA) minA = mm[pa + 2];
+          if (mm[pa + 3] > maxA) maxA = mm[pa + 3];
+          pa += 2;
+          let minB = mm[pb], maxB = mm[pb + 1];
+          if (mm[pb + 2] < minB) minB = mm[pb + 2];
+          if (mm[pb + 3] > maxB) maxB = mm[pb + 3];
+          pb += 2;
+          if (minB < minA) minA = minB;
+          if (maxB > maxA) maxA = maxB;
+          const test = (minA + maxA) >> 1;
+          if (maxA - minA < contrast) th[ti++] = test < 128 ? WHITE : BLACK;
+          else th[ti++] = test;
+        }
+        a += rowStride;
+      }
+
+      // application
+      let di = 0, trow = 0;
+      for (let j = 0; j < this.h; j += t) {
+        const tileH = (j + t > this.h) ? this.h - j : t;
+        for (let k = 0; k < tileH; k++) {
+          let tp = trow;
+          for (let m = 0; m < w; m += t) {
+            const tt = th[tp++];
+            const tileW = (m + t > w) ? w - m : t;
+            for (let n = 0; n < tileW; n++, di++) dest[di] = src[di] > tt ? WHITE : BLACK;
+          }
+        }
+        trow += this.thW;
+      }
+    }
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* Segmentation (segment.c)                                          */
+
+  function newRegionObject(maxAdj) {
+    return {
+      colour: 0, left: 0, top: 0, right: 0, bottom: 0, flags: 0,
+      level: NOT_TRAVERSED, depth: 0, childrenVisited: 0, descendentCount: 0x7fff,
+      depthString: null, adj: new Array(maxAdj), adjCount: 0, next: null,
+    };
+  }
+
+  class Segmenter {
+    constructor(width, height, maxAdj) {
+      this.w = width; this.h = height; this.maxAdj = maxAdj;
+      this.regions = []; this.regionCount = 0; this.freed = null;
+      this.refs = []; this.refCount = 0;
+      this.rowA = new Array(width); this.rowB = new Array(width);
+    }
+
+    newRegion(x, y, colour) {
+      let r;
+      if (this.freed) { r = this.freed; this.freed = r.next; }
+      else {
+        r = this.regions[this.regionCount];
+        if (!r) r = this.regions[this.regionCount] = newRegionObject(this.maxAdj);
+        this.regionCount++;
+      }
+      r.colour = colour; r.left = r.right = x; r.top = r.bottom = y;
+      r.flags = 0; r.level = NOT_TRAVERSED; r.depth = 0; r.childrenVisited = 0;
+      r.descendentCount = 0x7fff; r.adjCount = 0; r.depthString = null;
+      let ref = this.refs[this.refCount];
+      if (!ref) ref = this.refs[this.refCount] = { region: null, redirect: null };
+      this.refCount++;
+      ref.redirect = ref; ref.region = r;
+      return ref;
+    }
+
+    static resolve(ref) {
+      if (ref.redirect !== ref) {
+        let res = ref;
+        while (res.redirect !== res) res = res.redirect;
+        ref.redirect = res;
+        return res;
+      }
+      return ref;
+    }
+
+    static isAdjacent(r1, r2) {
+      if (r1.adjCount > r2.adjCount) { const t = r1; r1 = r2; r2 = t; }
+      for (let i = 0; i < r1.adjCount; i++) if (r1.adj[i] === r2) return true;
+      return false;
+    }
+
+    static removeAdjacentFrom(r1, r2) {
+      for (let i = 0; i < r1.adjCount; i++) {
+        if (r1.adj[i] === r2) { r1.adj[i] = r1.adj[--r1.adjCount]; return; }
+      }
+    }
+
+    static makeSaturated(r1) {
+      for (let i = 0; i < r1.adjCount; i++) {
+        const a = r1.adj[i];
+        Segmenter.removeAdjacentFrom(a, r1);
+        a.flags |= FRAGMENTED;
+      }
+      r1.adjCount = 0;
+      r1.flags |= SATURATED;
+    }
+
+    makeAdjacent(r1, r2) {
+      if (Segmenter.isAdjacent(r1, r2)) return;
+      const max = this.maxAdj;
+      if (r1.flags & SATURATED) r2.flags |= FRAGMENTED;
+      else if (r2.flags & SATURATED) r1.flags |= FRAGMENTED;
+      else if (r1.adjCount === max) {
+        Segmenter.makeSaturated(r1);
+        r2.flags |= FRAGMENTED;
+        if (r2.adjCount === max) { Segmenter.makeSaturated(r2); r1.flags |= FRAGMENTED; }
+      } else if (r2.adjCount === max) {
+        Segmenter.makeSaturated(r2);
+        r1.flags |= FRAGMENTED;
+      } else {
+        r1.adj[r1.adjCount++] = r2;
+        r2.adj[r2.adjCount++] = r1;
+      }
+    }
+
+    mergeRegions(r1, r2) {
+      if (r1.flags & SATURATED) {
+        Segmenter.makeSaturated(r2);
+        if (r2.flags & SATURATED) Segmenter.makeSaturated(r1);
+      } else if (r2.flags & SATURATED) {
+        Segmenter.makeSaturated(r1);
+      } else {
+        for (let i = 0; i < r2.adjCount; i++) {
+          const a = r2.adj[i];
+          if (Segmenter.isAdjacent(a, r1)) {
+            Segmenter.removeAdjacentFrom(a, r2);
+            r2.adj[i] = r2.adj[--r2.adjCount];
+          }
+        }
+        if (r1.adjCount + r2.adjCount > this.maxAdj) {
+          Segmenter.makeSaturated(r1);
+          Segmenter.makeSaturated(r2);
+        } else {
+          for (let i = 0; i < r2.adjCount; i++) {
+            const a = r2.adj[i];
+            for (let k = 0; k < a.adjCount; k++) if (a.adj[k] === r2) { a.adj[k] = r1; break; }
+            r1.adj[r1.adjCount++] = a;
+          }
+          r2.adjCount = 0;
+        }
+      }
+      r1.flags |= r2.flags;
+      if (r2.left < r1.left) r1.left = r2.left;
+      if (r2.top < r1.top) r1.top = r2.top;
+      if (r2.right > r1.right) r1.right = r2.right;
+      if (r2.bottom > r1.bottom) r1.bottom = r2.bottom;
+    }
+
+    step(src) {
+      const W = this.w, H = this.h, resolve = Segmenter.resolve;
+      let cur = this.rowA, prev = this.rowB;
+      this.refCount = 0; this.regionCount = 0; this.freed = null;
+
+      // première ligne
+      cur[0] = this.newRegion(0, 0, src[0]);
+      cur[0].region.flags |= ADJ_ROOT;
+      for (let x = 1, i = 1; x < W; x++, i++) {
+        if (src[i] === src[i - 1]) cur[x] = cur[x - 1];
+        else {
+          cur[x] = this.newRegion(x, 0, src[i]);
+          cur[x].region.flags |= ADJ_ROOT;
+          this.makeAdjacent(cur[x].region, cur[x - 1].region);
+        }
+      }
+
+      for (let y = 1; y < H; y++) {
+        const tmp = prev; prev = cur; cur = tmp;
+        let i = y * W;
+
+        // bord gauche
+        prev[0] = resolve(prev[0]);
+        if (src[i] === prev[0].region.colour) cur[0] = prev[0];
+        else {
+          cur[0] = this.newRegion(0, y, src[i]);
+          cur[0].region.flags |= ADJ_ROOT;
+          this.makeAdjacent(cur[0].region, prev[0].region);
+        }
+        i++;
+
+        let x = 1;
+        for (; x < W; x++, i++) {
+          prev[x] = resolve(prev[x]);
+          if (src[i] === src[i - 1]) {
+            cur[x] = cur[x - 1];
+            if (cur[x] !== prev[x] && src[i] === prev[x].region.colour) {
+              // fusion de la région courante dans celle du dessus
+              const p = prev[x], c = cur[x];
+              this.mergeRegions(p.region, c.region);
+              c.region.flags = FREE;
+              c.region.next = this.freed;
+              this.freed = c.region;
+              c.region = null;
+              c.redirect = p;
+              cur[x] = p;
+            }
+          } else {
+            const west = cur[x - 1].region;
+            if (west.right < x - 1) west.right = x - 1;
+            if (src[i] === prev[x].region.colour) {
+              cur[x] = prev[x];
+              cur[x].region.bottom = y;
+            } else {
+              cur[x] = this.newRegion(x, y, src[i]);
+              this.makeAdjacent(cur[x].region, prev[x].region);
+            }
+          }
+        }
+        // bord droit
+        cur[W - 1].region.flags |= ADJ_ROOT;
+      }
+
+      for (let x = 0; x < W; x++) {
+        cur[x] = resolve(cur[x]);
+        cur[x].region.flags |= ADJ_ROOT;
+      }
+    }
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* Recherche et décodage des fiducials (fidtrackX.c)                 */
+
+  function calculateAngle(dx, dy) {
+    let r = Math.atan2(dy, dx) - Math.PI * 0.5;
+    if (r < 0) r += 2 * Math.PI;
+    return r;
+  }
+
+  function depthStringCmp(a, b) {
+    const sa = a.depthString, sb = b.depthString;
+    if (!sa) return sb ? 1 : 0;
+    if (!sb) return -1;
+    return sa < sb ? 1 : (sa > sb ? -1 : 0); // ordre "left heavy" (strcmp inversé)
+  }
+
+  // distance d'édition (Levenshtein) avec arrêt anticipé
+  function editDistance(a, b, cap) {
+    const n = a.length, m = b.length;
+    if (Math.abs(n - m) >= cap) return cap;
+    let prev = new Array(m + 1), cur = new Array(m + 1);
+    for (let j = 0; j <= m; j++) prev[j] = j;
+    for (let i = 1; i <= n; i++) {
+      cur[0] = i; let rowMin = i;
+      for (let j = 1; j <= m; j++) {
+        const c = a.charCodeAt(i - 1) === b.charCodeAt(j - 1) ? 0 : 1;
+        cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + c);
+        if (cur[j] < rowMin) rowMin = cur[j];
+      }
+      if (rowMin >= cap) return cap;
+      const t = prev; prev = cur; cur = t;
+    }
+    return prev[m];
+  }
+
+  class FidTracker {
+    /* opts : { tile: 10, gradient: 32, tolerant: false, trees } */
+    constructor(width, height, opts) {
+      if (Array.isArray(opts)) opts = { trees: opts };
+      opts = opts || {};
+      const t = buildTreeIdMap(opts.trees || DEFAULT_TREES);
+      this.tolerant = !!opts.tolerant;
+      this.tree = t;
+      this.w = width; this.h = height;
+      this.minTargetCount = t.minNode - 1;
+      this.maxTargetCount = t.maxNode - 1;
+      this.minTargetRange = Math.max(3, this.minTargetCount - 2);
+      this.minDepth = t.minDepth;
+      this.maxDepth = t.maxDepth;
+      this.minLeafs = t.minDeepLeafs - 1;
+      this.gray = new Uint8Array(width * height);
+      this.bin = new Uint8Array(width * height);
+      this.thresholder = new Thresholder(width, height, opts.tile || 10); // 10 = réglage par défaut de reacTIVision
+      // mode tolérant : accepte quelques nœuds parasites (poussières, reflets, bords flous)
+      this.candMax = this.maxTargetCount + (this.tolerant ? 8 : 0);
+      this.walkDepth = this.maxDepth + (this.tolerant ? 1 : 0);
+      this.segmenter = new Segmenter(width, height, t.maxAdjacencies + (this.tolerant ? 16 : 0));
+      this.gradient = opts.gradient != null ? opts.gradient : 32;
+      this.treeList = [...t.map.entries()].filter(e => e[1] >= 0);
+    }
+
+    setDepth(r, depth) {
+      r.depth = depth;
+      if (r.adjCount !== 1) {
+        for (let i = 0; i < r.adjCount; i++) {
+          const a = r.adj[i];
+          if (a.descendentCount < r.descendentCount) this.setDepth(a, depth + 1);
+        }
+      }
+    }
+
+    propagate(r) {
+      let parent = null;
+      r.descendentCount = 0;
+      r.depth = 0;
+      r.level = TRAVERSING;
+      for (let i = 0; i < r.adjCount; i++) {
+        const a = r.adj[i];
+        if (a.level === TRAVERSED) {
+          r.descendentCount += a.descendentCount + 1;
+          r.depth = Math.max(r.depth, a.depth + 1);
+        } else {
+          parent = a;
+        }
+      }
+      r.level = TRAVERSED;
+
+      const depthOk = r.depth >= this.minDepth && r.depth <= this.walkDepth;
+      if ((r.descendentCount === this.maxTargetCount ||
+          (r.descendentCount === YAMA_COUNT && r.colour === WHITE && r.childrenVisited === 3 && r.adjCount === 4)) && depthOk) {
+        this.roots.push(r);
+      } else if (r.descendentCount >= this.minTargetCount && r.descendentCount <= this.candMax && depthOk) {
+        this.roots.push(r);
+      } else if (r.descendentCount >= this.minTargetRange && r.descendentCount <= this.candMax && depthOk) {
+        r.flags |= FUZZY;
+        this.roots.push(r);
+      } else if (parent && !(r.flags & (SATURATED | ADJ_ROOT | FREE))) {
+        parent.childrenVisited++;
+        if (r.descendentCount < this.candMax && r.depth < this.walkDepth) {
+          const pf = parent.flags;
+          if (!(pf & SATURATED) &&
+              ((!(pf & (ADJ_ROOT | FRAGMENTED)) && parent.childrenVisited === parent.adjCount - 1) ||
+               ((pf & (ADJ_ROOT | FRAGMENTED)) && parent.childrenVisited === parent.adjCount))) {
+            this.propagate(parent);
+          }
+        }
+      }
+    }
+
+    sumLeafCenters(s, r) {
+      const radius = 0.5 + r.depth;
+      const n = radius * radius * Math.PI;
+      if (r.adjCount === 1) {
+        const x = (r.left + r.right) * 0.5, y = (r.top + r.bottom) * 0.5;
+        const leafSize = (r.right - r.left) + (r.bottom - r.top);
+        if (leafSize <= LEAF_GATE_SIZE) return;
+        if (r.colour === 0) {
+          s.bx += x * n; s.by += y * n; s.bc += n;
+          s.bNodes++; s.bSize += leafSize;
+          if (leafSize < s.minB) s.minB = leafSize;
+          if (leafSize > s.maxB) s.maxB = leafSize;
+        } else {
+          s.wx += x * n; s.wy += y * n; s.wc += n;
+          s.wNodes++; s.wSize += leafSize;
+          if (leafSize < s.minW) s.minW = leafSize;
+          if (leafSize > s.maxW) s.maxW = leafSize;
+        }
+      } else {
+        for (let i = 0; i < r.adjCount; i++) {
+          const a = r.adj[i];
+          if (a.level === TRAVERSED && a.descendentCount < r.descendentCount) this.sumLeafCenters(s, a);
+        }
+      }
+    }
+
+    leftHeavy(r) {
+      let out = String.fromCharCode(48 + r.depth);
+      if (r.adjCount !== 1) {
+        for (let i = 0; i < r.adjCount; i++) {
+          const a = r.adj[i];
+          a.depthString = (a.level === TRAVERSED && a.descendentCount < r.descendentCount) ? this.leftHeavy(a) : null;
+        }
+        const sorted = r.adj.slice(0, r.adjCount).sort(depthStringCmp);
+        for (let i = 0; i < sorted.length; i++) {
+          r.adj[i] = sorted[i];
+          if (sorted[i].depthString) { out += sorted[i].depthString; sorted[i].depthString = null; }
+        }
+      }
+      return out;
+    }
+
+    /* ---- mode tolérant -------------------------------------------- */
+
+    // enfants "réels" d'un nœud : on écarte les sous-arbres minuscules (bruit)
+    kids(r, gate) {
+      const out = [];
+      for (let i = 0; i < r.adjCount; i++) {
+        const a = r.adj[i];
+        if (a.level === TRAVERSED && a.descendentCount < r.descendentCount &&
+            (a.right - a.left) + (a.bottom - a.top) >= gate) out.push(a);
+      }
+      return out;
+    }
+
+    tolString(r, depth, gate, s) {
+      const kids = this.kids(r, gate);
+      if (!kids.length) {   // feuille effective
+        const x = (r.left + r.right) * 0.5, y = (r.top + r.bottom) * 0.5;
+        const rad = 0.5 + depth, n = rad * rad * Math.PI;
+        if (r.colour === 0) { s.bx += x * n; s.by += y * n; s.bc += n; }
+        else { s.wx += x * n; s.wy += y * n; s.wc += n; }
+        s.nodes++;
+        return String.fromCharCode(48 + depth);
+      }
+      s.nodes++;
+      const parts = kids.map(k => this.tolString(k, depth + 1, gate, s));
+      parts.sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
+      return String.fromCharCode(48 + depth) + parts.join('');
+    }
+
+    nearest(key) {
+      let best = -1, bestD = 99, second = 99;
+      for (const [str, id] of this.treeList) {
+        if (str[0] !== key[0]) continue;
+        const d = editDistance(str, key, second + 1);
+        if (d < bestD) { second = bestD; bestD = d; best = id; }
+        else if (d < second) second = d;
+      }
+      return { id: best, d: bestD, second };
+    }
+
+    decodeTolerant(r) {
+      const gate = Math.max(3, 0.03 * ((r.right - r.left) + (r.bottom - r.top)));
+      const s = { bx: 0, by: 0, bc: 0, wx: 0, wy: 0, wc: 0, nodes: 0 };
+      const body = this.tolString(r, 0, gate, s);
+      const allX = (s.bx + s.wx) / (s.bc + s.wc), allY = (s.by + s.wy) / (s.bc + s.wc);
+      const blackX = s.bx / s.bc, blackY = s.by / s.bc;
+      const f = { id: INVALID_ID, x: allX, y: allY, angle: calculateAngle(allX - blackX, allY - blackY),
+                  left: r.left, top: r.top, right: r.right, bottom: r.bottom, approx: 0 };
+      if (!(allX >= 0) || !(allY >= 0) || !(s.bc > 0)) return f;
+      const key = (r.colour ? 'w' : 'b') + body;
+      const exact = this.tree.map.get(key);
+      if (exact !== undefined && exact >= 0) { f.id = exact; return f; }
+      // arbre proche : au plus 2 modifications, et sans ambiguïté avec un autre symbole
+      const len = this.tree.maxNode;
+      if (Math.abs(body.length - len) > 3) return f;
+      const m = this.nearest(key);
+      if (m.id >= 0 && m.d <= 2 && m.second > m.d) { f.id = m.id; f.approx = m.d; }
+      return f;
+    }
+
+    decode(r) {
+      if (this.tolerant) return this.decodeTolerant(r);
+      const s = { bx: 0, by: 0, bc: 0, wx: 0, wy: 0, wc: 0, bNodes: 0, wNodes: 0, bSize: 0, wSize: 0,
+                  minB: 0xffff, minW: 0xffff, maxB: 0, maxW: 0 };
+      this.setDepth(r, 0);
+      this.sumLeafCenters(s, r);
+      const allX = (s.bx + s.wx) / (s.bc + s.wc);
+      const allY = (s.by + s.wy) / (s.bc + s.wc);
+      const blackX = s.bx / s.bc, blackY = s.by / s.bc;
+      const f = { id: INVALID_ID, x: allX, y: allY, angle: calculateAngle(allX - blackX, allY - blackY),
+                  left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+      if (!(allX >= 0) || !(allY >= 0)) return f;
+
+      if (r.flags & FUZZY) {
+        if (s.wNodes >= this.minLeafs || s.bNodes >= this.minLeafs) f.id = FUZZY_ID;
+        return f;
+      }
+      const bAvg = s.bNodes > 0 ? s.bSize / s.bNodes : 0;
+      const wAvg = s.wNodes > 0 ? s.wSize / s.wNodes : 0;
+      const extremeB = s.bNodes > 0 && (s.minB < bAvg * 0.5 || s.maxB > bAvg * 2);
+      const extremeW = s.wNodes > 0 && (s.minW < wAvg * 0.5 || s.maxW > wAvg * 2);
+      if (extremeB || extremeW) {
+        if (s.wNodes > this.minLeafs || s.bNodes > this.minLeafs) f.id = FUZZY_ID;
+        return f;
+      }
+      const key = (r.colour ? 'w' : 'b') + this.leftHeavy(r);
+      const id = this.tree.map.get(key);
+      if (id !== undefined) f.id = id;
+      else if (s.wNodes >= this.minLeafs || s.bNodes >= this.minLeafs) f.id = FUZZY_ID;
+      return f;
+    }
+
+    /* gray : Uint8Array (w*h) en niveaux de gris. Retourne les fiducials identifiés. */
+    process(gray) {
+      this.thresholder.run(gray, this.bin, this.gradient);
+      const seg = this.segmenter;
+      seg.step(this.bin);
+      this.roots = [];
+      for (let i = 0; i < seg.regionCount; i++) {
+        const r = seg.regions[i];
+        if (r.adjCount === 1 && !(r.flags & (SATURATED | FRAGMENTED | ADJ_ROOT | FREE))) this.propagate(r);
+      }
+      const result = [];
+      for (const r of this.roots) {
+        const f = this.decode(r);
+        if (f.id >= 0) result.push(f);
+      }
+      return result;
+    }
+  }
+
+  global.FidTracker = FidTracker;
+  if (typeof module !== 'undefined') module.exports = { FidTracker };
+})(typeof window !== 'undefined' ? window : globalThis);
+</script>
+<script>
+(() => {
+  /* ======================= RÉGLAGES ======================= */
+  const TARGET_ID = 0;
+  // Son déclenché. Pour un fichier : SON = { fichier: 'data:audio/mpeg;base64,...' } (ou une URL).
+  const SON = { bip: true };
+  const REARM_MS = 1500;      // absence nécessaire avant de redéclencher
+  const APPROX_HITS = 2;      // détections approchées nécessaires...
+  const APPROX_WINDOW = 900;  // ...dans cette fenêtre (ms)
+  const MAX_SIDE = 640;       // résolution d'analyse
+  const GREEN = '#33ff66', GREEN_HI = '#b8ffc8', GREEN_LO = '#0f7a2e';
+  /* ======================================================== */
+
+  const $ = id => document.getElementById(id);
+  const video = $('video'), fx = $('fx'), ctx = fx.getContext('2d');
+  const camBtn = $('cam'), statusEl = $('status'), fpsEl = $('fps'), notice = $('notice');
+  const work = document.createElement('canvas');
+  const wctx = work.getContext('2d', { willReadFrequently: true });
+
+  let audio = null, soundBuffer = null, unlocked = false;
+  let armed = true, lastSeen = -1e9, approxHits = [];
+  let frameNo = 0, lastVideoTime = -1, facing = 'environment', mirrored = false, stream = null;
+  let fpsT = 0, fpsN = 0;
+  const track = { x: 0, y: 0, tx: 0, ty: 0, r: 0, a: 0, nx: 0, ny: 0, alpha: 0, seen: -1e9, init: false, burst: -1e9 };
+
+  const setStatus = t => { statusEl.textContent = t; };
+
+  /* ---------------- son ---------------- */
+  function unlock() {
+    if (unlocked) return;
+    unlocked = true;
+    try { audio = new (window.AudioContext || window.webkitAudioContext)(); audio.resume(); } catch (e) {}
+    if (SON.fichier && audio) {
+      fetch(SON.fichier).then(r => r.arrayBuffer()).then(b => audio.decodeAudioData(b)).then(buf => { soundBuffer = buf; }).catch(() => {});
+    }
+    const el = document.documentElement;
+    try { const p = el.requestFullscreen && el.requestFullscreen({ navigationUI: 'hide' }); if (p) p.catch(() => {}); } catch (e) {}
+  }
+  document.addEventListener('pointerdown', unlock, { capture: true });
+  document.addEventListener('keydown', unlock, { capture: true });
+
+  function beep() {   // bip "haut-parleur de PC"
+    if (!audio) return;
+    const t = audio.currentTime, osc = audio.createOscillator(), g = audio.createGain();
+    osc.type = 'square';
+    osc.frequency.setValueAtTime(880, t); osc.frequency.setValueAtTime(587, t + 0.09);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.12, t + 0.01);
+    g.gain.setValueAtTime(0.12, t + 0.17);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.2);
+    osc.connect(g).connect(audio.destination);
+    osc.start(t); osc.stop(t + 0.22);
+  }
+
+  function playSound() {
+    document.dispatchEvent(new CustomEvent('fiducial-son'));
+    if (SON.fichier) {
+      if (audio && soundBuffer) { const s = audio.createBufferSource(); s.buffer = soundBuffer; s.connect(audio.destination); s.start(); }
+      else { try { new Audio(SON.fichier).play().catch(() => {}); } catch (e) {} }
+    } else if (SON.bip) beep();
+  }
+
+  /* ---------------- détection ---------------- */
+  const sets = new Map();
+  function trackersFor(w, h) {   // seuillage : 10 px (défaut reacTIVision), plus fin, plus large
+    const key = w + 'x' + h;
+    if (!sets.has(key)) sets.set(key, [10, 6, 16].map(tile => new FidTracker(w, h, { tolerant: true, tile })));
+    return sets.get(key);
+  }
+
+  function analyze() {
+    const vw = video.videoWidth, vh = video.videoHeight;
+    const s = Math.min(1, MAX_SIDE / Math.max(vw, vh));
+    const w = Math.round(vw * s), h = Math.round(vh * s);
+    if (work.width !== w || work.height !== h) { work.width = w; work.height = h; }
+    wctx.drawImage(video, 0, 0, w, h);
+    const px = wctx.getImageData(0, 0, w, h).data;
+    const set = trackersFor(w, h);
+    const gray = set.gray || (set.gray = new Uint8Array(w * h));
+    for (let i = 0, j = 0; j < gray.length; i += 4, j++) gray[j] = (px[i] * 77 + px[i + 1] * 150 + px[i + 2] * 29) >> 8;
+    for (const k of [0, 1 + (frameNo++ % 2)]) {
+      const hit = set[k].process(gray).find(f => f.id === TARGET_ID);
+      if (hit) return { hit, s, w, h };
+    }
+    return { hit: null, s, w, h };
+  }
+
+  function toScreen(f, s) {   // vidéo en object-fit: cover, miroir pour la caméra avant
+    const W = fx.width, H = fx.height, vw = video.videoWidth, vh = video.videoHeight;
+    const k = Math.max(W / vw, H / vh), ox = (W - vw * k) / 2, oy = (H - vh * k) / 2, m = k / s;
+    let x = ox + f.x * m;
+    if (mirrored) x = W - x;
+    return { x, y: oy + f.y * m, r: Math.max(f.right - f.left, f.bottom - f.top) * 0.5 * m };
+  }
+
+  function onFrame(now) {
+    const { hit, s, w, h } = analyze();
+    fpsN++; if (now - fpsT > 1000) { fpsEl.textContent = Math.round(fpsN * 1000 / (now - fpsT)) + ' FPS'; fpsN = 0; fpsT = now; }
+    if (hit) {
+      const p = toScreen(hit, s);
+      if (!track.init || Math.hypot(p.x - track.x, p.y - track.y) > p.r * 1.5) { track.x = p.x; track.y = p.y; track.init = true; }
+      track.tx = p.x; track.ty = p.y; track.r = p.r; track.seen = now;
+      track.a = hit.angle; track.nx = hit.x / w; track.ny = hit.y / h;
+      lastSeen = now;
+      let fire = hit.approx === 0;
+      if (!fire) {
+        approxHits = approxHits.filter(t => now - t < APPROX_WINDOW);
+        approxHits.push(now);
+        fire = approxHits.length >= APPROX_HITS;
+      }
+      if (fire && armed) { armed = false; playSound(); track.burst = now; }
+      const deg = Math.round(track.a * 180 / Math.PI);
+      setStatus('ID 00 X' + track.nx.toFixed(2).slice(1) + ' Y' + track.ny.toFixed(2).slice(1) + ' A' + String(deg).padStart(3, '0') + (armed ? '' : ' LOCK'));
+    } else {
+      if (!armed && now - lastSeen > REARM_MS) armed = true;
+      if (now - lastSeen > 300) setStatus('SCAN' + '.'.repeat(1 + ((now / 300) | 0) % 3).padEnd(3, ' '));
+    }
+  }
+
+  /* ---------------- rendu ---------------- */
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    fx.width = Math.round(innerWidth * dpr); fx.height = Math.round(innerHeight * dpr);
+  }
+  addEventListener('resize', resize); resize();
+
+  const glyphCanvas = document.createElement('canvas');
+  const gctx = glyphCanvas.getContext('2d');
+
+  function draw(now) {
+    const dpr = fx.width / innerWidth;
+    ctx.clearRect(0, 0, fx.width, fx.height);
+    const visible = now - track.seen < 250;
+    track.alpha += ((visible ? 1 : 0) - track.alpha) * (visible ? 0.4 : 0.15);
+    if (!visible && track.alpha < 0.02) track.init = false;
+    if (track.init) { track.x += (track.tx - track.x) * 0.55; track.y += (track.ty - track.y) * 0.55; }
+    if (track.alpha < 0.01) return;
+
+    const burst = Math.max(0, 1 - (now - track.burst) / 600);        // 1 -> 0 après le déclenchement
+    const fs = Math.round(Math.max(80 * dpr, Math.min(170 * dpr, track.r * 1.2)) * (1 + 0.2 * burst));
+    const label = String(TARGET_ID);
+    const split = fs * (0.025 + 0.1 * burst);
+
+    // 1) composer le glyphe hors écran : bloc noir + aberration verte + halo
+    const gw = Math.ceil(fs * 1.3), gh = Math.ceil(fs * 1.3);
+    if (glyphCanvas.width !== gw || glyphCanvas.height !== gh) { glyphCanvas.width = gw; glyphCanvas.height = gh; }
+    const g = gctx, cx = gw / 2, cy = gh / 2;
+    g.clearRect(0, 0, gw, gh);
+    g.globalAlpha = 0.85; g.fillStyle = '#010a03';
+    g.fillRect(cx - fs * 0.34, cy - fs * 0.44, fs * 0.68, fs * 0.84);
+    g.font = fs + 'px VT323, "Courier New", monospace';
+    g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.globalAlpha = 0.8; g.fillStyle = GREEN_LO; g.fillText(label, cx - split, cy);
+    g.globalAlpha = 0.45; g.fillStyle = GREEN_HI; g.fillText(label, cx + split, cy);
+    g.globalAlpha = 1; g.shadowColor = GREEN; g.shadowBlur = 16 * dpr; g.fillStyle = GREEN; g.fillText(label, cx, cy);
+    g.shadowBlur = 0;
+
+    // 2) le recopier à l'écran, en bandes décalées quand ça "glitche"
+    const glitch = burst > 0 || Math.random() < 0.05;
+    const x0 = track.x - gw / 2, y0 = track.y - gh / 2;
+    ctx.save();
+    ctx.globalAlpha = track.alpha;
+    if (!glitch) ctx.drawImage(glyphCanvas, x0, y0);
+    else {
+      const bands = 9, bh = gh / bands, amp = fs * (0.05 + 0.35 * burst);
+      for (let i = 0; i < bands; i++) {
+        const off = Math.random() < (burst > 0 ? 0.6 : 0.25) ? (Math.random() - 0.5) * 2 * amp : 0;
+        ctx.drawImage(glyphCanvas, 0, i * bh, gw, bh, x0 + off, y0 + i * bh, gw, bh);
+      }
+    }
+    ctx.restore();
+  }
+
+  function loop(now) {
+    if (video.readyState >= 2 && video.videoWidth && video.currentTime !== lastVideoTime) {
+      lastVideoTime = video.currentTime;
+      onFrame(now);
+    }
+    draw(now);
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+
+  /* ---------------- caméra ---------------- */
+  async function openCamera(mode) {
+    if (stream) stream.getTracks().forEach(t => t.stop());
+    const base = { width: { ideal: 1280 }, height: { ideal: 720 } };
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { ...base, facingMode: { exact: mode } } }); }
+    catch (e) {
+      if (e && (e.name === 'NotAllowedError' || e.name === 'SecurityError')) throw e;
+      stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { ...base, facingMode: mode } });
+    }
+    const t = stream.getVideoTracks()[0];
+    try { await t.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch (e) {}
+    const set = (t.getSettings && t.getSettings()) || {};
+    mirrored = (set.facingMode || mode) === 'user';
+    video.classList.toggle('mirror', mirrored);
+    video.srcObject = stream;
+    await video.play();
+    facing = mode;
+    camBtn.textContent = mode === 'user' ? '[CAM: AVT]' : '[CAM: ARR]';
+    track.init = false; lastVideoTime = -1;
+  }
+
+  async function startLive() {
+    try {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('indisponible');
+      await openCamera('environment');
+      camBtn.hidden = false;
+      setStatus('SCAN...');
+      try { await navigator.wakeLock.request('screen'); } catch (e) {}
+    } catch (e) {
+      setStatus('ERR: CAMERA BLOQUEE');
+      notice.hidden = false;
+    }
+  }
+
+  camBtn.addEventListener('click', async () => {
+    camBtn.disabled = true;
+    setStatus('SWITCH CAMERA...');
+    try { await openCamera(facing === 'environment' ? 'user' : 'environment'); }
+    catch (e) { try { await openCamera(facing); } catch (e2) {} }
+    camBtn.disabled = false;
+  });
+
+  /* clip filmé : seul recours quand la page n'a pas le droit d'ouvrir la caméra */
+  $('clip').addEventListener('change', async (ev) => {
+    const file = ev.target.files && ev.target.files[0];
+    ev.target.value = '';
+    if (!file) return;
+    unlock();
+    notice.hidden = true;
+    if (video.src) URL.revokeObjectURL(video.src);
+    video.srcObject = null; mirrored = false; video.classList.remove('mirror');
+    video.src = URL.createObjectURL(file);
+    armed = true; approxHits = []; lastVideoTime = -1;
+    setStatus('LECTURE CLIP...');
+    try { await video.play(); } catch (e) { notice.hidden = false; return; }
+    video.onended = () => { notice.hidden = false; setStatus('FIN DU CLIP'); };
+  });
+
+  if (document.fonts && document.fonts.load) document.fonts.load('48px VT323').catch(() => {});
+  startLive();
+})();
+</script>
+
+</body>
+</html>

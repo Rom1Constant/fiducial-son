@@ -1,0 +1,333 @@
+<title>Fiducial Voix</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=VT323&display=swap">
+<style>
+  /* Terminal phosphore vert : la caméra en fond, teintée ; texte en VT323 ; lignes de balayage. */
+  :root {
+    --void: #010a03; --phosphor: #33ff66; --phosphor-hi: #b8ffc8; --phosphor-lo: #0f7a2e;
+    --dim: rgba(51, 255, 102, .55);
+    --mono: "VT323", "Courier New", ui-monospace, monospace;
+    color-scheme: dark;
+  }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: var(--void); color: var(--phosphor); }
+  body { font: 400 20px/1 var(--mono); -webkit-user-select: none; user-select: none; touch-action: manipulation; }
+
+  video, #fx, .crt { position: fixed; inset: 0; width: 100%; height: 100%; }
+  video {
+    object-fit: cover; background: var(--void);
+    /* camera en monochrome vert (retirer cette ligne pour l'image naturelle) */
+    filter: grayscale(1) sepia(1) hue-rotate(72deg) saturate(2.6) brightness(.82) contrast(1.15);
+  }
+  video.mirror { transform: scaleX(-1); }
+  .crt {
+    pointer-events: none; z-index: 1;
+    background:
+      repeating-linear-gradient(to bottom, rgba(0, 0, 0, .28) 0 1px, transparent 1px 3px),
+      radial-gradient(ellipse at center, transparent 55%, rgba(0, 0, 0, .65) 100%);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .crt { animation: flicker 4s steps(1) infinite; }
+    @keyframes flicker { 0%, 100% { opacity: 1; } 47% { opacity: .9; } 48% { opacity: 1; } 83% { opacity: .94; } }
+    .cursor { animation: blink 1s steps(1) infinite; }
+    @keyframes blink { 50% { opacity: 0; } }
+  }
+
+  .bar {
+    position: fixed; z-index: 2; left: 0; right: 0; display: flex; justify-content: space-between; align-items: center; gap: 12px;
+    padding-left: max(14px, env(safe-area-inset-left, 0px)); padding-right: max(14px, env(safe-area-inset-right, 0px));
+    text-shadow: 0 0 6px rgba(51, 255, 102, .6); text-transform: uppercase; letter-spacing: .04em;
+    font-variant-numeric: tabular-nums;
+  }
+  .bar.top { top: calc(env(safe-area-inset-top, 0px) + 10px); }
+  .bar.bottom { bottom: calc(env(safe-area-inset-bottom, 0px) + 12px); color: var(--dim); font-size: 18px; }
+  .title { color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .cam {
+    font: inherit; text-transform: uppercase; color: var(--phosphor); background: rgba(1, 10, 3, .55);
+    border: 1px solid var(--phosphor); padding: 4px 8px 2px; cursor: pointer; white-space: nowrap; flex: none;
+    text-shadow: inherit; box-shadow: 0 0 8px rgba(51, 255, 102, .35);
+  }
+  .cam:active { background: var(--phosphor); color: var(--void); }
+  .cam:focus-visible, .film:focus-visible, #clip:focus-visible + .film { outline: 2px dashed var(--phosphor-hi); outline-offset: 3px; }
+
+  .notice {
+    position: fixed; z-index: 3; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    width: min(88vw, 420px); display: flex; flex-direction: column; gap: 14px;
+    background: rgba(1, 10, 3, .88); border: 1px solid var(--phosphor); padding: 16px;
+    text-shadow: 0 0 6px rgba(51, 255, 102, .6); box-shadow: 0 0 18px rgba(51, 255, 102, .25);
+  }
+  .notice p { margin: 0; line-height: 1.15; }
+  .film {
+    align-self: flex-start; font: inherit; color: var(--void); background: var(--phosphor); padding: 6px 10px 4px;
+    cursor: pointer; text-transform: uppercase;
+  }
+  #clip { position: fixed; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+</style>
+
+<video id="video" playsinline muted autoplay></video>
+<canvas id="fx"></canvas>
+<div class="crt" aria-hidden="true"></div>
+
+<div class="bar top">
+  <span class="title">REACTIVISION/AMOEBA/ID 0<span class="cursor">_</span></span>
+  <button type="button" class="cam" id="cam" hidden>[CAM: ARR]</button>
+</div>
+<div class="bar bottom">
+  <span id="status">INIT CAMERA...</span>
+  <span id="fps"></span>
+</div>
+
+<div class="notice" id="notice" hidden>
+  <p>&gt; ACCES CAMERA DIRECT REFUSE DANS CETTE FENETRE.</p>
+  <p>&gt; POUR FILMER EN CONTINU, OUVRIR LA VERSION WEB (HTTPS).</p>
+  <input type="file" id="clip" accept="video/*" capture="environment">
+  <label for="clip" class="film">[ ANALYSER UN CLIP ]</label>
+</div>
+
+<script>/*FIDTRACK*/</script>
+<script>
+(() => {
+  /* ======================= RÉGLAGES ======================= */
+  const TARGET_ID = 0;
+  // Son déclenché. Pour un fichier : SON = { fichier: 'data:audio/mpeg;base64,...' } (ou une URL).
+  const SON = { bip: true };
+  const REARM_MS = 1500;      // absence nécessaire avant de redéclencher
+  const APPROX_HITS = 2;      // détections approchées nécessaires...
+  const APPROX_WINDOW = 900;  // ...dans cette fenêtre (ms)
+  const MAX_SIDE = 640;       // résolution d'analyse
+  const GREEN = '#33ff66', GREEN_HI = '#b8ffc8', GREEN_LO = '#0f7a2e';
+  /* ======================================================== */
+
+  const $ = id => document.getElementById(id);
+  const video = $('video'), fx = $('fx'), ctx = fx.getContext('2d');
+  const camBtn = $('cam'), statusEl = $('status'), fpsEl = $('fps'), notice = $('notice');
+  const work = document.createElement('canvas');
+  const wctx = work.getContext('2d', { willReadFrequently: true });
+
+  let audio = null, soundBuffer = null, unlocked = false;
+  let armed = true, lastSeen = -1e9, approxHits = [];
+  let frameNo = 0, lastVideoTime = -1, facing = 'environment', mirrored = false, stream = null;
+  let fpsT = 0, fpsN = 0;
+  const track = { x: 0, y: 0, tx: 0, ty: 0, r: 0, a: 0, nx: 0, ny: 0, alpha: 0, seen: -1e9, init: false, burst: -1e9 };
+
+  const setStatus = t => { statusEl.textContent = t; };
+
+  /* ---------------- son ---------------- */
+  function unlock() {
+    if (unlocked) return;
+    unlocked = true;
+    try { audio = new (window.AudioContext || window.webkitAudioContext)(); audio.resume(); } catch (e) {}
+    if (SON.fichier && audio) {
+      fetch(SON.fichier).then(r => r.arrayBuffer()).then(b => audio.decodeAudioData(b)).then(buf => { soundBuffer = buf; }).catch(() => {});
+    }
+    const el = document.documentElement;
+    try { const p = el.requestFullscreen && el.requestFullscreen({ navigationUI: 'hide' }); if (p) p.catch(() => {}); } catch (e) {}
+  }
+  document.addEventListener('pointerdown', unlock, { capture: true });
+  document.addEventListener('keydown', unlock, { capture: true });
+
+  function beep() {   // bip "haut-parleur de PC"
+    if (!audio) return;
+    const t = audio.currentTime, osc = audio.createOscillator(), g = audio.createGain();
+    osc.type = 'square';
+    osc.frequency.setValueAtTime(880, t); osc.frequency.setValueAtTime(587, t + 0.09);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.12, t + 0.01);
+    g.gain.setValueAtTime(0.12, t + 0.17);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.2);
+    osc.connect(g).connect(audio.destination);
+    osc.start(t); osc.stop(t + 0.22);
+  }
+
+  function playSound() {
+    document.dispatchEvent(new CustomEvent('fiducial-son'));
+    if (SON.fichier) {
+      if (audio && soundBuffer) { const s = audio.createBufferSource(); s.buffer = soundBuffer; s.connect(audio.destination); s.start(); }
+      else { try { new Audio(SON.fichier).play().catch(() => {}); } catch (e) {} }
+    } else if (SON.bip) beep();
+  }
+
+  /* ---------------- détection ---------------- */
+  const sets = new Map();
+  function trackersFor(w, h) {   // seuillage : 10 px (défaut reacTIVision), plus fin, plus large
+    const key = w + 'x' + h;
+    if (!sets.has(key)) sets.set(key, [10, 6, 16].map(tile => new FidTracker(w, h, { tolerant: true, tile })));
+    return sets.get(key);
+  }
+
+  function analyze() {
+    const vw = video.videoWidth, vh = video.videoHeight;
+    const s = Math.min(1, MAX_SIDE / Math.max(vw, vh));
+    const w = Math.round(vw * s), h = Math.round(vh * s);
+    if (work.width !== w || work.height !== h) { work.width = w; work.height = h; }
+    wctx.drawImage(video, 0, 0, w, h);
+    const px = wctx.getImageData(0, 0, w, h).data;
+    const set = trackersFor(w, h);
+    const gray = set.gray || (set.gray = new Uint8Array(w * h));
+    for (let i = 0, j = 0; j < gray.length; i += 4, j++) gray[j] = (px[i] * 77 + px[i + 1] * 150 + px[i + 2] * 29) >> 8;
+    for (const k of [0, 1 + (frameNo++ % 2)]) {
+      const hit = set[k].process(gray).find(f => f.id === TARGET_ID);
+      if (hit) return { hit, s, w, h };
+    }
+    return { hit: null, s, w, h };
+  }
+
+  function toScreen(f, s) {   // vidéo en object-fit: cover, miroir pour la caméra avant
+    const W = fx.width, H = fx.height, vw = video.videoWidth, vh = video.videoHeight;
+    const k = Math.max(W / vw, H / vh), ox = (W - vw * k) / 2, oy = (H - vh * k) / 2, m = k / s;
+    let x = ox + f.x * m;
+    if (mirrored) x = W - x;
+    return { x, y: oy + f.y * m, r: Math.max(f.right - f.left, f.bottom - f.top) * 0.5 * m };
+  }
+
+  function onFrame(now) {
+    const { hit, s, w, h } = analyze();
+    fpsN++; if (now - fpsT > 1000) { fpsEl.textContent = Math.round(fpsN * 1000 / (now - fpsT)) + ' FPS'; fpsN = 0; fpsT = now; }
+    if (hit) {
+      const p = toScreen(hit, s);
+      if (!track.init || Math.hypot(p.x - track.x, p.y - track.y) > p.r * 1.5) { track.x = p.x; track.y = p.y; track.init = true; }
+      track.tx = p.x; track.ty = p.y; track.r = p.r; track.seen = now;
+      track.a = hit.angle; track.nx = hit.x / w; track.ny = hit.y / h;
+      lastSeen = now;
+      let fire = hit.approx === 0;
+      if (!fire) {
+        approxHits = approxHits.filter(t => now - t < APPROX_WINDOW);
+        approxHits.push(now);
+        fire = approxHits.length >= APPROX_HITS;
+      }
+      if (fire && armed) { armed = false; playSound(); track.burst = now; }
+      const deg = Math.round(track.a * 180 / Math.PI);
+      setStatus('ID 00 X' + track.nx.toFixed(2).slice(1) + ' Y' + track.ny.toFixed(2).slice(1) + ' A' + String(deg).padStart(3, '0') + (armed ? '' : ' LOCK'));
+    } else {
+      if (!armed && now - lastSeen > REARM_MS) armed = true;
+      if (now - lastSeen > 300) setStatus('SCAN' + '.'.repeat(1 + ((now / 300) | 0) % 3).padEnd(3, ' '));
+    }
+  }
+
+  /* ---------------- rendu ---------------- */
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    fx.width = Math.round(innerWidth * dpr); fx.height = Math.round(innerHeight * dpr);
+  }
+  addEventListener('resize', resize); resize();
+
+  const glyphCanvas = document.createElement('canvas');
+  const gctx = glyphCanvas.getContext('2d');
+
+  function draw(now) {
+    const dpr = fx.width / innerWidth;
+    ctx.clearRect(0, 0, fx.width, fx.height);
+    const visible = now - track.seen < 250;
+    track.alpha += ((visible ? 1 : 0) - track.alpha) * (visible ? 0.4 : 0.15);
+    if (!visible && track.alpha < 0.02) track.init = false;
+    if (track.init) { track.x += (track.tx - track.x) * 0.55; track.y += (track.ty - track.y) * 0.55; }
+    if (track.alpha < 0.01) return;
+
+    const burst = Math.max(0, 1 - (now - track.burst) / 600);        // 1 -> 0 après le déclenchement
+    const fs = Math.round(Math.max(80 * dpr, Math.min(170 * dpr, track.r * 1.2)) * (1 + 0.2 * burst));
+    const label = String(TARGET_ID);
+    const split = fs * (0.025 + 0.1 * burst);
+
+    // 1) composer le glyphe hors écran : bloc noir + aberration verte + halo
+    const gw = Math.ceil(fs * 1.3), gh = Math.ceil(fs * 1.3);
+    if (glyphCanvas.width !== gw || glyphCanvas.height !== gh) { glyphCanvas.width = gw; glyphCanvas.height = gh; }
+    const g = gctx, cx = gw / 2, cy = gh / 2;
+    g.clearRect(0, 0, gw, gh);
+    g.globalAlpha = 0.85; g.fillStyle = '#010a03';
+    g.fillRect(cx - fs * 0.34, cy - fs * 0.44, fs * 0.68, fs * 0.84);
+    g.font = fs + 'px VT323, "Courier New", monospace';
+    g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.globalAlpha = 0.8; g.fillStyle = GREEN_LO; g.fillText(label, cx - split, cy);
+    g.globalAlpha = 0.45; g.fillStyle = GREEN_HI; g.fillText(label, cx + split, cy);
+    g.globalAlpha = 1; g.shadowColor = GREEN; g.shadowBlur = 16 * dpr; g.fillStyle = GREEN; g.fillText(label, cx, cy);
+    g.shadowBlur = 0;
+
+    // 2) le recopier à l'écran, en bandes décalées quand ça "glitche"
+    const glitch = burst > 0 || Math.random() < 0.05;
+    const x0 = track.x - gw / 2, y0 = track.y - gh / 2;
+    ctx.save();
+    ctx.globalAlpha = track.alpha;
+    if (!glitch) ctx.drawImage(glyphCanvas, x0, y0);
+    else {
+      const bands = 9, bh = gh / bands, amp = fs * (0.05 + 0.35 * burst);
+      for (let i = 0; i < bands; i++) {
+        const off = Math.random() < (burst > 0 ? 0.6 : 0.25) ? (Math.random() - 0.5) * 2 * amp : 0;
+        ctx.drawImage(glyphCanvas, 0, i * bh, gw, bh, x0 + off, y0 + i * bh, gw, bh);
+      }
+    }
+    ctx.restore();
+  }
+
+  function loop(now) {
+    if (video.readyState >= 2 && video.videoWidth && video.currentTime !== lastVideoTime) {
+      lastVideoTime = video.currentTime;
+      onFrame(now);
+    }
+    draw(now);
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+
+  /* ---------------- caméra ---------------- */
+  async function openCamera(mode) {
+    if (stream) stream.getTracks().forEach(t => t.stop());
+    const base = { width: { ideal: 1280 }, height: { ideal: 720 } };
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { ...base, facingMode: { exact: mode } } }); }
+    catch (e) {
+      if (e && (e.name === 'NotAllowedError' || e.name === 'SecurityError')) throw e;
+      stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { ...base, facingMode: mode } });
+    }
+    const t = stream.getVideoTracks()[0];
+    try { await t.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch (e) {}
+    const set = (t.getSettings && t.getSettings()) || {};
+    mirrored = (set.facingMode || mode) === 'user';
+    video.classList.toggle('mirror', mirrored);
+    video.srcObject = stream;
+    await video.play();
+    facing = mode;
+    camBtn.textContent = mode === 'user' ? '[CAM: AVT]' : '[CAM: ARR]';
+    track.init = false; lastVideoTime = -1;
+  }
+
+  async function startLive() {
+    try {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('indisponible');
+      await openCamera('environment');
+      camBtn.hidden = false;
+      setStatus('SCAN...');
+      try { await navigator.wakeLock.request('screen'); } catch (e) {}
+    } catch (e) {
+      setStatus('ERR: CAMERA BLOQUEE');
+      notice.hidden = false;
+    }
+  }
+
+  camBtn.addEventListener('click', async () => {
+    camBtn.disabled = true;
+    setStatus('SWITCH CAMERA...');
+    try { await openCamera(facing === 'environment' ? 'user' : 'environment'); }
+    catch (e) { try { await openCamera(facing); } catch (e2) {} }
+    camBtn.disabled = false;
+  });
+
+  /* clip filmé : seul recours quand la page n'a pas le droit d'ouvrir la caméra */
+  $('clip').addEventListener('change', async (ev) => {
+    const file = ev.target.files && ev.target.files[0];
+    ev.target.value = '';
+    if (!file) return;
+    unlock();
+    notice.hidden = true;
+    if (video.src) URL.revokeObjectURL(video.src);
+    video.srcObject = null; mirrored = false; video.classList.remove('mirror');
+    video.src = URL.createObjectURL(file);
+    armed = true; approxHits = []; lastVideoTime = -1;
+    setStatus('LECTURE CLIP...');
+    try { await video.play(); } catch (e) { notice.hidden = false; return; }
+    video.onended = () => { notice.hidden = false; setStatus('FIN DU CLIP'); };
+  });
+
+  if (document.fonts && document.fonts.load) document.fonts.load('48px VT323').catch(() => {});
+  startLive();
+})();
+</script>
